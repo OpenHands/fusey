@@ -109,6 +109,7 @@ var _ fs.NodeGetxattrer    = (*Node)(nil)
 var _ fs.NodeSetxattrer    = (*Node)(nil)
 var _ fs.NodeListxattrer   = (*Node)(nil)
 var _ fs.NodeRemovexattrer = (*Node)(nil)
+var _ fs.NodeFsyncer       = (*Node)(nil)
 
 func (n *Node) Getattr(ctx context.Context, fh fs.FileHandle, out *gofuse.AttrOut) syscall.Errno {
 	inode, ok := n.f.idx.GetInode(n.ino)
@@ -460,7 +461,6 @@ type FileHandle struct {
 var _ fs.FileReader  = (*FileHandle)(nil)
 var _ fs.FileWriter  = (*FileHandle)(nil)
 var _ fs.FileFlusher = (*FileHandle)(nil)
-var _ fs.FileFsyncer = (*FileHandle)(nil)
 
 func (fh *FileHandle) Read(ctx context.Context, dest []byte, off int64) (gofuse.ReadResult, syscall.Errno) {
 	inode, ok := fh.f.idx.GetInode(fh.ino)
@@ -533,32 +533,40 @@ func (fh *FileHandle) Flush(ctx context.Context) syscall.Errno {
 	return 0
 }
 
-// Fsync makes the file's data durable:
+// sync makes all written data and the index durable:
 //  1. Flush the in-memory active chunk to the backing store so all written
 //     bytes are retrievable without relying on the process staying alive.
 //  2. Persist the index snapshot to cacheDir so the file-to-extent mapping
-//     survives a restart.
+//     and directory entries survive a restart.
 //
-// Both operations are idempotent; calling Fsync multiple times is safe.
-func (fh *FileHandle) Fsync(ctx context.Context, flags uint32) syscall.Errno {
-	if err := fh.f.cs.FlushActive(ctx); err != nil {
+// Both operations are idempotent; calling sync multiple times is safe.
+func (f *Fusey) sync(ctx context.Context) syscall.Errno {
+	if err := f.cs.FlushActive(ctx); err != nil {
 		return syscall.EIO
 	}
-	if fh.f.cacheDir != "" {
+	if f.cacheDir != "" {
 		// Save the underlying index. FUSE holds an FSIndex interface;
 		// both *index.Index and *journal.JournaledIndex have the Save
 		// method on the inner index, so we unwrap the wrapper if needed.
 		var raw *index.Index
-		if w, ok := fh.f.idx.(interface{ Inner() *index.Index }); ok {
+		if w, ok := f.idx.(interface{ Inner() *index.Index }); ok {
 			raw = w.Inner()
 		} else {
-			raw = fh.f.idx.(*index.Index)
+			raw = f.idx.(*index.Index)
 		}
-		if err := index.Save(raw, fh.f.cacheDir); err != nil {
+		if err := index.Save(raw, f.cacheDir); err != nil {
 			return syscall.EIO
 		}
 	}
 	return 0
+}
+
+// Fsync serves fsync(2) on files and directories. go-fuse prefers NodeFsyncer
+// over a handle's FileFsyncer, and falls back to it for FSYNCDIR, which would
+// otherwise return ENOTSUP. Callers such as the SDK's atomic_write_text fsync
+// the parent directory after a rename and treat that error as fatal.
+func (n *Node) Fsync(ctx context.Context, fh fs.FileHandle, flags uint32) syscall.Errno {
+	return n.f.sync(ctx)
 }
 
 // --- helpers ---
