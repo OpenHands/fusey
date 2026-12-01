@@ -4,6 +4,7 @@ package fuse
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -445,4 +446,110 @@ func TestFsync(t *testing.T) {
 		t.Errorf("second fsync: %v", err)
 	}
 	f2.Close()
+}
+
+// TestFsyncDirectory verifies that fsync(2) on a directory succeeds (go-fuse
+// answers FSYNCDIR with ENOTSUP unless the node implements Fsync) and that it
+// makes directory entries durable by persisting the index snapshot.
+func TestFsyncDirectory(t *testing.T) {
+	mnt, cacheDir, cleanup := mountFS(t)
+	defer cleanup()
+
+	if err := os.WriteFile(filepath.Join(mnt, "entry.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dir, err := os.Open(mnt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	if err := dir.Sync(); err != nil {
+		t.Fatalf("fsync(directory): %v", err)
+	}
+
+	loaded, err := index.Load(cacheDir, 4096)
+	if err != nil {
+		t.Fatalf("load persisted index: %v", err)
+	}
+	if _, ok := loaded.Lookup(index.RootIno, "entry.txt"); !ok {
+		t.Error("entry.txt missing from persisted index after directory fsync")
+	}
+}
+
+// TestAtomicWriteSequence replays the syscalls of the SDK's atomic_write_text
+// (temp file, fchmod, fsync, rename, fsync of the parent directory), which
+// failed with ENOTSUP on the directory fsync.
+func TestAtomicWriteSequence(t *testing.T) {
+	mnt, _, cleanup := mountFS(t)
+	defer cleanup()
+
+	sub := filepath.Join(mnt, "conversations")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tmp := filepath.Join(sub, ".base_state.json.abc123.tmp")
+	final := filepath.Join(sub, "base_state.json")
+
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		t.Fatalf("fchmod: %v", err)
+	}
+	if _, err := f.WriteString(`{"ok":true}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Sync(); err != nil {
+		t.Fatalf("fsync(file): %v", err)
+	}
+	f.Close()
+	if err := os.Rename(tmp, final); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+
+	dir, err := os.Open(sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	if err := dir.Sync(); err != nil {
+		t.Fatalf("fsync(parent directory): %v", err)
+	}
+
+	got, err := os.ReadFile(final)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != `{"ok":true}` {
+		t.Errorf("content after atomic write: got %q", got)
+	}
+}
+
+// TestNodeFsyncWithoutMount exercises Node.Fsync directly, so the durability
+// behavior is covered on machines without /dev/fuse (where the mounted tests skip).
+func TestNodeFsyncWithoutMount(t *testing.T) {
+	local, err := chunks.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := index.New(4096)
+	cacheDir := t.TempDir()
+	f := New(idx, chunks.NewChunkStore(local, 64*1024*1024), 1<<30, cacheDir, false)
+
+	if _, err := idx.MakeDir(index.RootIno, "sub", 0o755, 0, 0, time.Now().UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+	if errno := f.Root().Fsync(context.Background(), nil, 0); errno != 0 {
+		t.Fatalf("Node.Fsync: %v", errno)
+	}
+
+	loaded, err := index.Load(cacheDir, 4096)
+	if err != nil {
+		t.Fatalf("load persisted index: %v", err)
+	}
+	if _, ok := loaded.Lookup(index.RootIno, "sub"); !ok {
+		t.Error("directory entry missing from persisted index after Node.Fsync")
+	}
 }
