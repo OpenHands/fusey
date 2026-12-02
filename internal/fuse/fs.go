@@ -30,7 +30,7 @@ type FSIndex interface {
 	GetInode(ino uint64) (index.Inode, bool)
 	Lookup(parentIno uint64, name string) (uint64, bool)
 	Readdir(ino uint64) ([]index.DirEntry, error)
-	GetExtents(ino uint64) ([]index.Extent, bool)
+	ExtentsInRange(ino uint64, off, end int64) ([]index.Extent, bool)
 	GetSymlink(ino uint64) (string, bool)
 	GetXattrs(ino uint64) map[string]string
 	GetParentIno(ino uint64) uint64
@@ -476,7 +476,7 @@ func (fh *FileHandle) Read(ctx context.Context, dest []byte, off int64) (gofuse.
 	}
 	need := end - off
 
-	exts, ok := fh.f.idx.GetExtents(fh.ino)
+	exts, ok := fh.f.idx.ExtentsInRange(fh.ino, off, end)
 	if !ok {
 		return gofuse.ReadResultData(nil), 0
 	}

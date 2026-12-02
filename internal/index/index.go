@@ -6,6 +6,7 @@ package index
 
 import (
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 )
@@ -85,6 +86,14 @@ func FromSnapshot(snap *Snapshot, blockSize int32) *Index {
 	}
 	if idx.xattrs == nil {
 		idx.xattrs = map[uint64]map[string]string{}
+	}
+	// Snapshots written before extents were kept sorted may be out of order.
+	for ino, exts := range idx.extents {
+		byOffset := func(i, j int) bool { return exts[i].FileOffset < exts[j].FileOffset }
+		if !sort.SliceIsSorted(exts, byOffset) {
+			sort.SliceStable(exts, byOffset)
+			idx.extents[ino] = exts
+		}
 	}
 	// Rebuild dirIndex from the flat DirEntry slice.
 	for _, e := range snap.DirEntries {
@@ -245,6 +254,23 @@ func (idx *Index) GetExtents(ino uint64) ([]Extent, bool) {
 	}
 	cp := make([]Extent, len(exts))
 	copy(cp, exts)
+	return cp, true
+}
+
+// ExtentsInRange returns, in file-offset order, only the extents of ino that
+// overlap [off, end). It relies on the per-file extent list being sorted and
+// non-overlapping, so the lookup is O(log n + k) and copies just k extents.
+func (idx *Index) ExtentsInRange(ino uint64, off, end int64) ([]Extent, bool) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	exts, ok := idx.extents[ino]
+	if !ok {
+		return nil, false
+	}
+	lo := sort.Search(len(exts), func(i int) bool { return exts[i].FileOffset+exts[i].Length > off })
+	hi := lo + sort.Search(len(exts)-lo, func(i int) bool { return exts[lo+i].FileOffset >= end })
+	cp := make([]Extent, hi-lo)
+	copy(cp, exts[lo:hi])
 	return cp, true
 }
 
@@ -655,35 +681,7 @@ func (idx *Index) WriteExtent(ino uint64, ext Extent, now int64) error {
 	}
 
 	end := ext.FileOffset + ext.Length
-	surviving := idx.extents[ino][:0]
-	for _, e := range idx.extents[ino] {
-		eEnd := e.FileOffset + e.Length
-		if eEnd <= ext.FileOffset || e.FileOffset >= end {
-			// No overlap: keep as-is.
-			surviving = append(surviving, e)
-			continue
-		}
-		// Trim head portion that precedes the write.
-		if e.FileOffset < ext.FileOffset {
-			surviving = append(surviving, Extent{
-				ChunkID:     e.ChunkID,
-				ChunkOffset: e.ChunkOffset,
-				Length:      ext.FileOffset - e.FileOffset,
-				FileOffset:  e.FileOffset,
-			})
-		}
-		// Trim tail portion that follows the write.
-		if eEnd > end {
-			surviving = append(surviving, Extent{
-				ChunkID:     e.ChunkID,
-				ChunkOffset: e.ChunkOffset + (end - e.FileOffset),
-				Length:      eEnd - end,
-				FileOffset:  end,
-			})
-		}
-	}
-	surviving = append(surviving, ext)
-	idx.extents[ino] = surviving
+	idx.extents[ino] = spliceExtent(idx.extents[ino], ext)
 
 	if end > inode.Size {
 		inode.Size = end
@@ -694,6 +692,64 @@ func (idx *Index) WriteExtent(ino uint64, ext Extent, now int64) error {
 	idx.dirty = true
 	idx.remoteDirty = true
 	return nil
+}
+
+// extentsAdjacent reports whether b continues a both in the file and in the
+// same chunk, so the two can be stored as one extent.
+func extentsAdjacent(a, b Extent) bool {
+	return a.ChunkID == b.ChunkID &&
+		a.ChunkOffset+a.Length == b.ChunkOffset &&
+		a.FileOffset+a.Length == b.FileOffset
+}
+
+// spliceExtent inserts ext into exts (sorted by FileOffset, non-overlapping),
+// trimming or dropping the extents it overlaps, and merges it with a
+// contiguous neighbour. Merging matters because a file written with many small
+// write() calls would otherwise carry one extent per call.
+func spliceExtent(exts []Extent, ext Extent) []Extent {
+	end := ext.FileOffset + ext.Length
+	lo := sort.Search(len(exts), func(i int) bool { return exts[i].FileOffset+exts[i].Length > ext.FileOffset })
+	hi := lo + sort.Search(len(exts)-lo, func(i int) bool { return exts[lo+i].FileOffset >= end })
+
+	mid := make([]Extent, 0, 3)
+	headTrimmed, tailTrimmed := false, false
+	if lo < hi {
+		if f := exts[lo]; f.FileOffset < ext.FileOffset {
+			f.Length = ext.FileOffset - f.FileOffset
+			mid = append(mid, f)
+			headTrimmed = true
+		}
+	}
+	mid = append(mid, ext)
+	if lo < hi {
+		if l := exts[hi-1]; l.FileOffset+l.Length > end {
+			cut := end - l.FileOffset
+			mid = append(mid, Extent{ChunkID: l.ChunkID, ChunkOffset: l.ChunkOffset + cut, Length: l.Length - cut, FileOffset: end})
+			tailTrimmed = true
+		}
+	}
+
+	if !headTrimmed && lo > 0 && extentsAdjacent(exts[lo-1], mid[0]) {
+		lo--
+		mid[0] = Extent{ChunkID: exts[lo].ChunkID, ChunkOffset: exts[lo].ChunkOffset, Length: exts[lo].Length + mid[0].Length, FileOffset: exts[lo].FileOffset}
+	}
+	if !tailTrimmed && hi < len(exts) && extentsAdjacent(mid[len(mid)-1], exts[hi]) {
+		mid[len(mid)-1].Length += exts[hi].Length
+		hi++
+	}
+
+	switch {
+	case hi-lo == len(mid):
+		copy(exts[lo:hi], mid)
+		return exts
+	case hi == len(exts):
+		return append(exts[:lo], mid...)
+	}
+	out := make([]Extent, 0, len(exts)-(hi-lo)+len(mid))
+	out = append(out, exts[:lo]...)
+	out = append(out, mid...)
+	out = append(out, exts[hi:]...)
+	return out
 }
 
 // SetSymlink records the target for a symlink inode and sets its size.

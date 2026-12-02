@@ -12,6 +12,16 @@ import (
 const snapshotFile = "index.cbor"
 const chunkIDPrefix = "chunk-"
 
+// The library defaults (131072) cap arrays and maps; a real index exceeds them
+// (e.g. a checkout with >131k files, or one file with >131k extents).
+var snapshotDecMode = func() cbor.DecMode {
+	dm, err := cbor.DecOptions{MaxArrayElements: 1 << 30, MaxMapPairs: 1 << 30}.DecMode()
+	if err != nil {
+		panic(err)
+	}
+	return dm
+}()
+
 // --- Private CBOR wire types ---
 //
 // Integer map keys (keyasint) eliminate per-record field-name overhead.
@@ -185,7 +195,7 @@ func Load(dir string, blockSize int32) (*Index, error) {
 		return nil, err // caller checks os.IsNotExist
 	}
 	var ws cborSnapshot
-	if err := cbor.Unmarshal(data, &ws); err != nil {
+	if err := snapshotDecMode.Unmarshal(data, &ws); err != nil {
 		return nil, fmt.Errorf("unmarshal snapshot: %w", err)
 	}
 	return FromSnapshot(fromWireSnapshot(ws), blockSize), nil
@@ -208,7 +218,7 @@ func Marshal(idx *Index) ([]byte, error) {
 // Unmarshal restores an Index from the CBOR bytes produced by Marshal.
 func Unmarshal(data []byte, blockSize int32) (*Index, error) {
 	var ws cborSnapshot
-	if err := cbor.Unmarshal(data, &ws); err != nil {
+	if err := snapshotDecMode.Unmarshal(data, &ws); err != nil {
 		return nil, fmt.Errorf("unmarshal snapshot: %w", err)
 	}
 	return FromSnapshot(fromWireSnapshot(ws), blockSize), nil
