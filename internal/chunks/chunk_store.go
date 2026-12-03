@@ -144,21 +144,17 @@ func (cs *ChunkStore) Append(ctx context.Context, data []byte, fileOffset int64)
 // The active chunk is served from the in-memory buffer without a store round-trip.
 func (cs *ChunkStore) Read(ctx context.Context, chunkID string, chunkOffset, length int64) ([]byte, error) {
 	cs.mu.Lock()
-	active := cs.activeID
-	var activeBuf []byte
-	if chunkID == active {
-		activeBuf = make([]byte, len(cs.activeBuf))
-		copy(activeBuf, cs.activeBuf)
+	if chunkID == cs.activeID {
+		defer cs.mu.Unlock()
+		if chunkOffset+length > int64(len(cs.activeBuf)) {
+			return nil, fmt.Errorf("read out of bounds: chunk %s offset %d length %d size %d",
+				chunkID, chunkOffset, length, len(cs.activeBuf))
+		}
+		out := make([]byte, length)
+		copy(out, cs.activeBuf[chunkOffset:chunkOffset+length])
+		return out, nil
 	}
 	cs.mu.Unlock()
-
-	if chunkID == active {
-		if chunkOffset+length > int64(len(activeBuf)) {
-			return nil, fmt.Errorf("read out of bounds: chunk %s offset %d length %d size %d",
-				chunkID, chunkOffset, length, len(activeBuf))
-		}
-		return activeBuf[chunkOffset : chunkOffset+length], nil
-	}
 	// Sealed chunk: serve from local cache if enabled, otherwise fetch directly.
 	if cs.cache != nil {
 		return cs.cache.readRange(ctx, cs.store, chunkID, chunkOffset, length)

@@ -337,3 +337,36 @@ func TestSealAfterFlushActive(t *testing.T) {
 		t.Errorf("sealed chunk: got %q, want %q", got, want)
 	}
 }
+
+func TestReadActiveChunkReturnsIndependentCopy(t *testing.T) {
+	ctx := context.Background()
+	_, cs := newTestStore(t)
+
+	first, err := cs.Append(ctx, []byte("abcdefghij"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := cs.Read(ctx, first.ChunkID, 2, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "cdef" {
+		t.Fatalf("got %q, want %q", got, "cdef")
+	}
+
+	// Sealing reuses the active buffer; a previously returned slice must not change.
+	if err := cs.Seal(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cs.Append(ctx, []byte("ZZZZZZZZZZ"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "cdef" {
+		t.Errorf("returned slice aliased the active buffer: now %q", got)
+	}
+
+	if _, err := cs.Read(ctx, cs.ActiveID(), 5, 100); err == nil {
+		t.Error("want out-of-bounds error reading past the active buffer")
+	}
+}
+
