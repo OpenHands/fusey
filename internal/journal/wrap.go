@@ -162,7 +162,13 @@ func (ji *JournaledIndex) Rename(srcParent uint64, srcName string, dstParent uin
 	// replacement and potential deletion.
 	var replacedIno uint64
 	var replacedNlink1 bool
+	srcIno, srcFound := ji.Index.Lookup(srcParent, srcName)
 	if ino, ok := ji.Index.Lookup(dstParent, dstName); ok {
+		if srcFound && ino == srcIno {
+			// Both names are the same inode: Index.Rename is a no-op, so there
+			// is nothing to record (and nothing is replaced or freed).
+			return ji.Index.Rename(srcParent, srcName, dstParent, dstName, now)
+		}
 		replacedIno = ino
 		if inode, ok := ji.Index.GetInode(ino); ok && inode.Nlink == 1 {
 			replacedNlink1 = true
