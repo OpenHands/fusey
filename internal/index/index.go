@@ -558,6 +558,12 @@ func (idx *Index) Rename(srcParent uint64, srcName string, dstParent uint64, dst
 	}
 	srcChild := idx.inodes[srcChildIno]
 
+	// POSIX: if both names refer to the same inode (including src == dst),
+	// rename does nothing. Falling through would free the inode we are moving.
+	if dstChildIno, exists := idx.dirIndex[dstParent][dstName]; exists && dstChildIno == srcChildIno {
+		return nil
+	}
+
 	// If destination exists, remove it first (must be empty if a directory).
 	if dstChildIno, exists := idx.dirIndex[dstParent][dstName]; exists {
 		dstChild := idx.inodes[dstChildIno]
